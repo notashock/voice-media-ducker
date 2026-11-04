@@ -1,0 +1,47 @@
+# Configuration for Windows Voice-Activated Media Ducking Service
+
+audio:
+  sample_rate: 16000
+  frame_samples: 512          # 32ms at 16kHz
+  duck_level: 0.20            # Lower background media to 20%
+  attack_ms: 100              # Ramp-down transition time
+  release_ms: 600             # Gentle ramp-up transition time
+  min_conversation_hold_ms: 3000 # Minimum conversation duck duration (3.0s)
+  silence_exit_ms: 3000          # Uninterrupted continuous silence required to exit conversation
+  idle_gate_rms: 0.004          # Zero-CPU threshold (bypasses ONNX/FFT when room is quiet)
+  vad_threshold: 0.35         # Neural voice activity confidence threshold (0.0 to 1.0)
+  energy_threshold: 0.012     # Minimum RMS voice threshold for room acoustics
+  speaker_bleed_factor: 0.15  # Expected acoustic transfer from speakers to laptop mic
+  debounce_frames: 3          # Require 3 consecutive speech frames (~96ms) to trigger ducking (rejects clicks/bumps)
+  curve_type: "scurve"        # Volume ramp easing: "scurve" (smooth cosine) or "linear"
+
+media_control:
+  enabled: true               # Auto-pause media on extended conversation
+  pause_after_speech_ms: 4000 # Pause media if conversation exceeds this duration (4.0s)
+  resume_after_silence_ms: 3000 # Continuous silence required before resuming playback (3.0s)
+
+standby:
+  enabled: true               # Suspend audio capture and VAD when no media is playing (0% CPU)
+  idle_timeout_sec: 5.0       # Seconds of no media sound before entering deep standby
+  poll_interval_sec: 2.0      # Standby check interval to detect new media playback
+
+exceptions:
+  # Dedicated call apps that will NEVER have their volume lowered
+  call_processes:
+    - "ms-teams.exe"
+    - "Teams.exe"
+    - "zoom.exe"
+    - "CptHost.exe"
+    - "slack.exe"
+    - "discord.exe"
+
+  # Browser processes checked for active microphone capture (Google Meet / Web calls)
+  browser_processes:
+    - "chrome.exe"
+    - "msedge.exe"
+    - "firefox.exe"
+    - "brave.exe"
+    - "opera.exe"
+
+  # System sounds and notifications won't be ducked
+  protect_system_sounds: true

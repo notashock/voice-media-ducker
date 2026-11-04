@@ -1,0 +1,212 @@
+"""Windows Voice-Activated Media Ducking Service with Conversation Hold.
+
+Intelligently detects human voice via Multi-Tier VAD, sustains ducking through natural
+conversation pauses, auto-pauses playing media during extended conversations, requires
+uninterrupted silence to restore, rejects PC speaker bleed, protects active calls (Teams,
+Zoom, Google Meet), and runs in deep 0% CPU standby when no media is playing.
+"""
+
+import argparse
+import logging
+import os
+import sys
+import time
+import yaml
+
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
+from src.audio_manager import AudioManager
+from src.media_controller import MediaController
+from src.state_machine import DuckState, VoiceDuckerStateMachine
+from src.stream_capture import DualStreamCapture
+from src.vad_detector import MultiTierVAD
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%H:%M:%S",
+)
+logger = logging.getLogger("VoiceMediaDucker")
+
+
+def load_config(config_path: str = "config.yaml") -> dict:
+    if not os.path.exists(config_path):
+        raise FileNotFoundError(f"Configuration file not found: {config_path}")
+    with open(config_path, "r", encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+def draw_meter(val: float, max_val: float = 0.5, length: int = 15) -> str:
+    """Generates an ASCII bar meter for visual monitoring."""
+    ratio = min(1.0, max(0.0, val / max_val))
+    filled = int(ratio * length)
+    return f"[{'#' * filled}{'-' * (length - filled)}]"
+
+
+def run_service(debug_mode: bool = False, config_path: str = "config.yaml"):
+    config = load_config(config_path)
+
+    audio_cfg = config.get("audio", {})
+    vad_thresh = float(audio_cfg.get("vad_threshold", 0.35))
+    energy_thresh = float(audio_cfg.get("energy_threshold", 0.012))
+    idle_gate = float(audio_cfg.get("idle_gate_rms", 0.004))
+    min_convo_ms = int(audio_cfg.get("min_conversation_hold_ms", 3000))
+    silence_exit_ms = int(audio_cfg.get("silence_exit_ms", 3000))
+    debounce_frames = int(audio_cfg.get("debounce_frames", 3))
+
+    media_cfg = config.get("media_control", {})
+    media_ctrl_enabled = bool(media_cfg.get("enabled", True))
+    pause_speech_ms = int(media_cfg.get("pause_after_speech_ms", 4000))
+
+    standby_cfg = config.get("standby", {})
+    standby_enabled = bool(standby_cfg.get("enabled", True))
+    idle_timeout_sec = float(standby_cfg.get("idle_timeout_sec", 5.0))
+    standby_poll_sec = float(standby_cfg.get("poll_interval_sec", 2.0))
+
+    audio_manager = AudioManager(config)
+    media_controller = MediaController(enabled=media_ctrl_enabled)
+    state_machine = VoiceDuckerStateMachine(
+        audio_manager,
+        media_controller=media_controller,
+        min_conversation_hold_ms=min_convo_ms,
+        silence_exit_ms=silence_exit_ms,
+        pause_after_speech_ms=pause_speech_ms,
+        debounce_frames=debounce_frames,
+    )
+    stream_capture = DualStreamCapture(config)
+    vad = MultiTierVAD(
+        vad_threshold=vad_thresh,
+        energy_threshold=energy_thresh,
+        idle_gate_rms=idle_gate,
+    )
+
+    print("=" * 75)
+    print(" [MIC] Windows Voice-Activated Media Ducking (Conversation & Auto-Pause)")
+    print("=" * 75)
+    print(f" Mode: {'Live Visual Debugger' if debug_mode else 'Background Service'}")
+    print(f" Hold: {min_convo_ms/1000.0:.1f}s | Silence Exit: {silence_exit_ms/1000.0:.1f}s | Auto-Pause: {pause_speech_ms/1000.0:.1f}s")
+    print(f" VAD Thresh: {vad_thresh:.2f} | Idle Gate: {idle_gate:.4f} RMS | Debounce: {debounce_frames} frames")
+    print(f" Deep Standby: {'Enabled (' + str(idle_timeout_sec) + 's idle)' if standby_enabled else 'Disabled'}")
+    print(" Press Ctrl+C at any time to quit safely.\n")
+
+    stream_capture.start()
+
+    last_session_check = 0.0
+    last_ui_draw = 0.0
+    last_media_active_time = time.monotonic()
+    active_calls = []
+
+    try:
+        while True:
+            now = time.monotonic()
+
+            # Poll active sessions and media presence periodically
+            if now - last_session_check > 2.0:
+                active_calls = audio_manager.get_active_call_apps()
+                has_active_media = (
+                    media_controller.is_any_media_playing()
+                    or media_controller.has_paused_media()
+                    or audio_manager.has_active_audio_output()
+                )
+
+                if has_active_media or state_machine.current_state != DuckState.IDLE:
+                    last_media_active_time = now
+
+                last_session_check = now
+
+                # Check if we should enter Deep Standby (0% CPU, release microphone)
+                if standby_enabled and (state_machine.current_state == DuckState.IDLE):
+                    if (now - last_media_active_time) >= idle_timeout_sec:
+                        if debug_mode:
+                            sys.stdout.write("\n[STANDBY] No media active. Capture suspended (0% CPU). Waiting for audio...\n")
+                            sys.stdout.flush()
+                        else:
+                            logger.info("No media active -> Entering Deep Standby (0% CPU)")
+
+                        stream_capture.stop()
+
+                        # Standby loop: poll lightly until media begins playing
+                        while True:
+                            time.sleep(standby_poll_sec)
+                            if (
+                                media_controller.is_any_media_playing()
+                                or audio_manager.has_active_audio_output()
+                            ):
+                                if debug_mode:
+                                    print("[WAKE] Media playback detected! Reactivating microphone...")
+                                else:
+                                    logger.info("Media playback detected -> Reactivating microphone stream")
+
+                                stream_capture.start()
+                                state_machine.reset()
+                                last_media_active_time = time.monotonic()
+                                last_session_check = time.monotonic()
+                                break
+
+            # Read synchronized continuous frames (blocks on condition event)
+            clean_frame, mic_rms, loop_rms, is_echo = stream_capture.read_clean_frame(timeout=0.04)
+
+            # Pass clean frame to Multi-Tier Voice Activity Detector
+            is_speech, prob = vad.is_speech(clean_frame)
+
+            # Update conversation state machine
+            state = state_machine.process_speech_event(is_speech, timestamp=now)
+
+            # Throttle terminal rendering to 20Hz (every 50ms) to conserve CPU
+            if debug_mode and (now - last_ui_draw >= 0.05):
+                last_ui_draw = now
+                mic_bar = draw_meter(mic_rms, max_val=0.15, length=10)
+                loop_bar = draw_meter(loop_rms, max_val=0.15, length=10)
+                vad_bar = draw_meter(prob, max_val=1.0, length=10)
+
+                echo_tag = "[ECHO] " if is_echo else "[CLEAN]"
+                state_tag = f"{state.value:<6}"
+
+                # Calculate remaining silence lock countdown
+                if state == DuckState.HOLD:
+                    silence_left = max(0.0, (silence_exit_ms / 1000.0) - (now - state_machine.last_speech_time))
+                    status_extra = f"LOCK:{silence_left:.1f}s"
+                elif state == DuckState.PAUSED:
+                    status_extra = "PAUSED (TALKING)"
+                elif state == DuckState.DUCKED:
+                    status_extra = "TALKING"
+                else:
+                    status_extra = "NORMAL"
+
+                call_str = ", ".join(active_calls) if active_calls else "None"
+
+                sys.stdout.write(
+                    f"\rMic:{mic_bar} Loop:{loop_bar} VAD:{vad_bar} {prob*100:3.0f}% | "
+                    f"[{state_tag}] {status_extra:<16} | {echo_tag} | Calls:[{call_str[:8]}]"
+                )
+                sys.stdout.flush()
+
+    except KeyboardInterrupt:
+        print("\n\nStopping service and safely restoring audio volumes...")
+    finally:
+        stream_capture.stop()
+        if media_controller:
+            media_controller.resume_paused_media()
+            media_controller.stop()
+        audio_manager.restore_all()
+        print("Done. All audio sessions restored to original volumes.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Voice-Activated Media Ducking Service for Windows")
+    parser.add_argument("--debug", action="store_true", help="Launch live terminal debugger with audio meters")
+    parser.add_argument("--run", action="store_true", help="Run as quiet background service")
+    parser.add_argument("--config", type=str, default="config.yaml", help="Path to config.yaml")
+
+    args = parser.parse_args()
+
+    debug = args.debug or not args.run
+    run_service(debug_mode=debug, config_path=args.config)
+
+
+if __name__ == "__main__":
+    main()
