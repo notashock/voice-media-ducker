@@ -32,12 +32,18 @@ class VoiceDuckerStateMachine:
         silence_exit_ms: int = 3000,
         pause_after_speech_ms: int = 4000,
         debounce_frames: int = 1,
+        resume_after_silence_ms: Optional[int] = None,
     ):
         self.audio_manager = audio_manager
         self.media_controller = media_controller
         self.min_conversation_duration = min_conversation_hold_ms / 1000.0  # seconds
         self.silence_exit_duration = silence_exit_ms / 1000.0              # seconds
         self.pause_after_speech_duration = pause_after_speech_ms / 1000.0  # seconds
+        # Silence needed to end a conversation in which media was paused.
+        # Defaults to silence_exit_ms, so behaviour is unchanged unless set.
+        if resume_after_silence_ms is None:
+            resume_after_silence_ms = silence_exit_ms
+        self.resume_after_silence_duration = resume_after_silence_ms / 1000.0  # seconds
         self.debounce_frames = max(1, debounce_frames)
 
         self.current_state = DuckState.IDLE
@@ -49,6 +55,12 @@ class VoiceDuckerStateMachine:
         # pausable GSMTC session exists (e.g. game audio), the pause call was
         # retried on every speech frame (~31 times a second) in the audio loop.
         self.pause_attempted = False
+
+    def required_silence(self) -> float:
+        """Seconds of uninterrupted silence needed to leave HOLD right now."""
+        if self.media_was_paused:
+            return self.resume_after_silence_duration
+        return self.silence_exit_duration
 
     def process_speech_event(self, is_speech: bool, timestamp: Optional[float] = None) -> DuckState:
         """Process an audio frame speech event and update conversational state.
@@ -120,7 +132,7 @@ class VoiceDuckerStateMachine:
                 # To exit hold and restore volume:
                 # 1. Must satisfy minimum conversation hold duration
                 # 2. Must observe uninterrupted silence for the full exit duration
-                if (silence_elapsed >= self.silence_exit_duration) and (convo_elapsed >= self.min_conversation_duration):
+                if (silence_elapsed >= self.required_silence()) and (convo_elapsed >= self.min_conversation_duration):
                     # If media was paused by us, resume it first at the currently ducked volume
                     if self.media_was_paused and self.media_controller:
                         self.media_controller.resume_paused_media()

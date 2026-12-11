@@ -14,8 +14,6 @@ import sys
 import time
 from typing import Optional
 
-import yaml
-
 if hasattr(sys.stdout, "reconfigure"):
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -23,6 +21,7 @@ if hasattr(sys.stdout, "reconfigure"):
         pass
 
 from src.audio_manager import AudioManager
+from src.config import load_config
 from src.media_controller import MediaController
 from src.presence_monitor import PresenceMonitor
 from src.state_machine import DuckState, VoiceDuckerStateMachine
@@ -84,13 +83,6 @@ def setup_logging(config: dict, debug_mode: bool = False) -> Optional[str]:
     return log_path
 
 
-def load_config(config_path: str = "config.yaml") -> dict:
-    if not os.path.exists(config_path):
-        raise FileNotFoundError(f"Configuration file not found: {config_path}")
-    with open(config_path, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f)
-
-
 def draw_meter(val: float, max_val: float = 0.5, length: int = 15) -> str:
     """Generates an ASCII bar meter for visual monitoring."""
     ratio = min(1.0, max(0.0, val / max_val))
@@ -111,6 +103,7 @@ def run_service(config: dict, debug_mode: bool = False):
     media_cfg = config.get("media_control", {})
     media_ctrl_enabled = bool(media_cfg.get("enabled", True))
     pause_speech_ms = int(media_cfg.get("pause_after_speech_ms", 4000))
+    resume_silence_ms = int(media_cfg.get("resume_after_silence_ms", silence_exit_ms))
 
     standby_cfg = config.get("standby", {})
     standby_enabled = bool(standby_cfg.get("enabled", True))
@@ -126,6 +119,7 @@ def run_service(config: dict, debug_mode: bool = False):
         min_conversation_hold_ms=min_convo_ms,
         silence_exit_ms=silence_exit_ms,
         pause_after_speech_ms=pause_speech_ms,
+        resume_after_silence_ms=resume_silence_ms,
         debounce_frames=debounce_frames,
     )
     stream_capture = DualStreamCapture(config)
@@ -222,7 +216,7 @@ def run_service(config: dict, debug_mode: bool = False):
 
                 # Calculate remaining silence lock countdown
                 if state == DuckState.HOLD:
-                    silence_left = max(0.0, (silence_exit_ms / 1000.0) - (now - state_machine.last_speech_time))
+                    silence_left = max(0.0, state_machine.required_silence() - (now - state_machine.last_speech_time))
                     status_extra = f"LOCK:{silence_left:.1f}s"
                 elif state == DuckState.PAUSED:
                     status_extra = "PAUSED (TALKING)"

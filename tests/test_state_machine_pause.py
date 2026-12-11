@@ -146,3 +146,34 @@ def test_pause_attempt_rearms_for_next_conversation():
     for t in (5.0, 6.0):
         sm.process_speech_event(is_speech=True, timestamp=t)
     assert mock_media.pause_active_media.call_count == 2
+
+
+def test_resume_after_silence_used_only_when_media_was_paused():
+    mock_audio = MagicMock()
+    mock_media = MagicMock()
+    mock_media.pause_active_media.return_value = True
+
+    sm = VoiceDuckerStateMachine(
+        mock_audio,
+        media_controller=mock_media,
+        debounce_frames=1,
+        min_conversation_hold_ms=0,
+        pause_after_speech_ms=1000,
+        silence_exit_ms=1000,
+        resume_after_silence_ms=5000,
+    )
+    sm.process_speech_event(is_speech=True, timestamp=0.0)
+    assert sm.process_speech_event(is_speech=True, timestamp=1.5) == DuckState.PAUSED
+    sm.process_speech_event(is_speech=False, timestamp=1.6)
+
+    # 2 s of silence: enough for silence_exit_ms, not for resume_after_silence_ms
+    assert sm.process_speech_event(is_speech=False, timestamp=3.5) == DuckState.HOLD
+    mock_media.resume_paused_media.assert_not_called()
+
+    assert sm.process_speech_event(is_speech=False, timestamp=6.6) == DuckState.IDLE
+    mock_media.resume_paused_media.assert_called_once()
+
+
+def test_resume_after_silence_defaults_to_silence_exit():
+    sm = VoiceDuckerStateMachine(MagicMock(), silence_exit_ms=2500)
+    assert sm.resume_after_silence_duration == 2.5
