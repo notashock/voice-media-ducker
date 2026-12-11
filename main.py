@@ -117,6 +117,7 @@ def run_service(config: dict, debug_mode: bool = False):
     standby_poll_sec = float(standby_cfg.get("poll_interval_sec", 2.0))
 
     audio_manager = AudioManager(config)
+    audio_manager.recover_from_crash()
     media_controller = MediaController(enabled=media_ctrl_enabled)
     state_machine = VoiceDuckerStateMachine(
         audio_manager,

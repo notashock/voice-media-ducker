@@ -7,6 +7,7 @@ versus media, and performs smooth volume ducking/restoration.
 
 import logging
 import math
+import os
 import threading
 import time
 import warnings
@@ -19,6 +20,8 @@ warnings.filterwarnings("ignore")
 import comtypes
 from pycaw.constants import AudioDeviceState
 from pycaw.pycaw import AudioSession, AudioUtilities, IAudioMeterInformation, IAudioSessionControl2, ISimpleAudioVolume
+
+from src.volume_journal import VolumeJournal, plan_recovery
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +61,55 @@ class AudioManager:
         self._ramp_thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self._running = True
+
+        # Crash-safe copy of original_volumes on disk (see src/volume_journal.py)
+        state_file = self.audio_cfg.get("state_file", ".state/ducked_volumes.json")
+        if state_file and not os.path.isabs(state_file):
+            base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            state_file = os.path.join(base_dir, state_file)
+        self.journal = VolumeJournal(state_file or None)
+
+    def recover_from_crash(self) -> int:
+        """Restore volumes left ducked by a previous run that did not exit cleanly.
+
+        Returns the number of sessions whose volume was restored.
+        """
+        leftover = self.journal.load()
+        if not leftover:
+            return 0
+
+        restored = 0
+        try:
+            comtypes.CoInitialize()
+            sessions = self._get_all_render_sessions()
+            current = {}
+            controls = {}
+            for key, _proc_name, volume_ctl in sessions:
+                try:
+                    current[key] = volume_ctl.GetMasterVolume()
+                    controls[key] = volume_ctl
+                except Exception:
+                    continue
+
+            for key, volume in plan_recovery(leftover, current).items():
+                try:
+                    controls[key].SetMasterVolume(volume, None)
+                    restored += 1
+                    logger.info("Recovered volume for %s -> %.0f%%", key, volume * 100)
+                except Exception as e:
+                    logger.debug("Could not recover volume for %s: %s", key, e)
+        except Exception as e:
+            logger.warning("Volume recovery failed: %s", e)
+        finally:
+            try:
+                comtypes.CoUninitialize()
+            except Exception:
+                pass
+
+        if restored:
+            logger.warning("Previous run did not exit cleanly; restored %d ducked session(s)", restored)
+        self.journal.clear()
+        return restored
 
     def _refresh_active_endpoints(self):
         """Scans and caches active render endpoint managers."""
@@ -335,11 +387,17 @@ class AudioManager:
                 if abs(cur_vol - target_session_vol) > 0.005:
                     volume_ctl.SetMasterVolume(target_session_vol, None)
 
+            # Persist originals while ducked so a crash can be undone.
+            # save() only touches the disk when the set of originals changed.
+            if ratio > 0.001:
+                self.journal.save(self.original_volumes)
+
             # Cleanup closed sessions when back at full volume
             if ratio <= 0.001:
                 for k in list(self.original_volumes.keys()):
                     if k not in current_keys:
                         del self.original_volumes[k]
+                self.journal.clear()
 
         except Exception as e:
             logger.debug("Error applying volume duck ratio: %s", e)

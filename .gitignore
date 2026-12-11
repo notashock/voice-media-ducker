@@ -30,3 +30,6 @@ temp/
 
 # Service log output
 logs/
+
+# Crash-recovery state
+.state/

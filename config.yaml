@@ -14,6 +14,7 @@ audio:
   speaker_bleed_factor: 0.15  # Expected acoustic transfer from speakers to laptop mic
   debounce_frames: 3          # Require 3 consecutive speech frames (~96ms) to trigger ducking (rejects clicks/bumps)
   curve_type: "scurve"        # Volume ramp easing: "scurve" (smooth cosine) or "linear"
+  state_file: ".state/ducked_volumes.json" # Original volumes saved here while ducked, so a crash can be undone
 
 media_control:
   enabled: true               # Auto-pause media on extended conversation
