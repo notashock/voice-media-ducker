@@ -6,7 +6,7 @@ versus media, and performs smooth volume ducking/restoration.
 """
 
 import logging
-import math
+import os
 import threading
 import time
 import warnings
@@ -19,6 +19,9 @@ warnings.filterwarnings("ignore")
 import comtypes
 from pycaw.constants import AudioDeviceState
 from pycaw.pycaw import AudioSession, AudioUtilities, IAudioMeterInformation, IAudioSessionControl2, ISimpleAudioVolume
+
+from src.easing import ramp_value
+from src.volume_journal import VolumeJournal, plan_recovery
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +43,10 @@ class AudioManager:
         self.browser_processes = set(p.lower() for p in self.exceptions_cfg.get("browser_processes", []))
         self.protect_system_sounds = bool(self.exceptions_cfg.get("protect_system_sounds", True))
 
+        # {process_name_lower: (checked_at_monotonic, is_using_mic)}
+        self._mic_usage_cache: Dict[str, Tuple[float, bool]] = {}
+        self.mic_cache_ttl_sec = 2.0
+
         # Stores baseline/original volume for sessions: {session_key: original_volume}
         self.original_volumes: Dict[str, float] = {}
         # Tracks current duck state: 0.0 (full normal volume) to 1.0 (fully ducked)
@@ -58,6 +65,55 @@ class AudioManager:
         self._ramp_thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self._running = True
+
+        # Crash-safe copy of original_volumes on disk (see src/volume_journal.py)
+        state_file = self.audio_cfg.get("state_file", ".state/ducked_volumes.json")
+        if state_file and not os.path.isabs(state_file):
+            base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            state_file = os.path.join(base_dir, state_file)
+        self.journal = VolumeJournal(state_file or None)
+
+    def recover_from_crash(self) -> int:
+        """Restore volumes left ducked by a previous run that did not exit cleanly.
+
+        Returns the number of sessions whose volume was restored.
+        """
+        leftover = self.journal.load()
+        if not leftover:
+            return 0
+
+        restored = 0
+        try:
+            comtypes.CoInitialize()
+            sessions = self._get_all_render_sessions()
+            current = {}
+            controls = {}
+            for key, _proc_name, volume_ctl in sessions:
+                try:
+                    current[key] = volume_ctl.GetMasterVolume()
+                    controls[key] = volume_ctl
+                except Exception:
+                    continue
+
+            for key, volume in plan_recovery(leftover, current).items():
+                try:
+                    controls[key].SetMasterVolume(volume, None)
+                    restored += 1
+                    logger.info("Recovered volume for %s -> %.0f%%", key, volume * 100)
+                except Exception as e:
+                    logger.debug("Could not recover volume for %s: %s", key, e)
+        except Exception as e:
+            logger.warning("Volume recovery failed: %s", e)
+        finally:
+            try:
+                comtypes.CoUninitialize()
+            except Exception:
+                pass
+
+        if restored:
+            logger.warning("Previous run did not exit cleanly; restored %d ducked session(s)", restored)
+        self.journal.clear()
+        return restored
 
     def _refresh_active_endpoints(self):
         """Scans and caches active render endpoint managers."""
@@ -80,9 +136,57 @@ class AudioManager:
         except Exception as e:
             logger.debug("Failed refreshing audio endpoints: %s", e)
 
+    @staticmethod
+    def _endpoint_id(device) -> Optional[str]:
+        """Endpoint ID of a pycaw device (AudioDevice in new pycaw, raw IMMDevice in old)."""
+        if device is None:
+            return None
+        dev_id = getattr(device, "id", None)
+        if dev_id:
+            return str(dev_id)
+        try:
+            return str(device.GetId())
+        except Exception:
+            return None
+
+    def get_default_device_ids(self) -> Tuple[Optional[str], Optional[str]]:
+        """Return (default speaker id, default microphone id); None where unavailable.
+
+        Used to notice when the user switches output/input (e.g. plugs in
+        headphones), so capture can be restarted on the new devices.
+        Call from a thread that has COM initialised.
+        """
+        speaker_id = mic_id = None
+        try:
+            speaker_id = self._endpoint_id(AudioUtilities.GetSpeakers())
+        except Exception as e:
+            logger.debug("No default render device: %s", e)
+        try:
+            mic_id = self._endpoint_id(AudioUtilities.GetMicrophone())
+        except Exception as e:
+            logger.debug("No default capture device: %s", e)
+        return speaker_id, mic_id
+
     def is_process_using_microphone(self, proc_name: str) -> bool:
-        """Check Windows Registry ConsentStore to determine if an app is actively using the microphone."""
+        """Cached wrapper around the registry check.
+
+        The volume ramp runs at 60 Hz and classifies every session on each
+        tick, so without a cache the registry was scanned dozens of times a
+        second per browser session. Mic state changes on a human timescale,
+        so a short TTL is plenty.
+        """
         proc_lower = proc_name.lower()
+        now = time.monotonic()
+        cached = self._mic_usage_cache.get(proc_lower)
+        if cached is not None and now - cached[0] < self.mic_cache_ttl_sec:
+            return cached[1]
+        in_use = self._query_mic_registry(proc_lower)
+        self._mic_usage_cache[proc_lower] = (now, in_use)
+        return in_use
+
+    def _query_mic_registry(self, proc_lower: str) -> bool:
+        """Check Windows Registry ConsentStore to determine if an app is actively using the microphone."""
+        proc_name = proc_lower
         base_path = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\NonPackaged"
 
         try:
@@ -225,14 +329,8 @@ class AudioManager:
                 elapsed = now - self._ramp_start_time
                 progress = min(1.0, max(0.0, elapsed / max(self._ramp_duration, 0.001)))
 
-                if self.curve_type == "scurve":
-                    # Cosine smoothstep: 0.5 * (1 - cos(pi * p))
-                    # Produces zero acceleration at edges, eliminating audio pops
-                    eased_progress = 0.5 * (1.0 - math.cos(math.pi * progress))
-                else:
-                    eased_progress = progress
-
-                current = self._ramp_start_ratio + (self.target_duck_ratio - self._ramp_start_ratio) * eased_progress
+                # S-curve (cosine smoothstep) easing, see src/easing.py
+                current = ramp_value(self._ramp_start_ratio, self.target_duck_ratio, progress, self.curve_type)
                 self.current_duck_ratio = current
                 is_complete = progress >= 1.0
 
@@ -335,11 +433,17 @@ class AudioManager:
                 if abs(cur_vol - target_session_vol) > 0.005:
                     volume_ctl.SetMasterVolume(target_session_vol, None)
 
+            # Persist originals while ducked so a crash can be undone.
+            # save() only touches the disk when the set of originals changed.
+            if ratio > 0.001:
+                self.journal.save(self.original_volumes)
+
             # Cleanup closed sessions when back at full volume
             if ratio <= 0.001:
                 for k in list(self.original_volumes.keys()):
                     if k not in current_keys:
                         del self.original_volumes[k]
+                self.journal.clear()
 
         except Exception as e:
             logger.debug("Error applying volume duck ratio: %s", e)

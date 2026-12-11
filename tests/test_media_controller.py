@@ -4,6 +4,11 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
+from src import media_controller as _mc
+
+if not _mc.WINSDK_AVAILABLE:
+    pytest.skip("Windows Runtime media control APIs not installed (Windows only)", allow_module_level=True)
+
 from src.media_controller import MediaController, PlaybackStatus
 
 

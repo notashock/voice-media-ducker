@@ -11,15 +11,25 @@ import logging
 import threading
 from typing import List, Optional, Set
 
+# Prefer the maintained modular pywinrt packages (winrt-Windows.Media.Control).
+# Fall back to the deprecated monolithic `winsdk` package for older installs.
 try:
-    from winsdk.windows.media.control import (
+    from winrt.windows.media.control import (
         GlobalSystemMediaTransportControlsSession as MediaSession,
         GlobalSystemMediaTransportControlsSessionManager as SessionManager,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
     )
     WINSDK_AVAILABLE = True
 except ImportError:
-    WINSDK_AVAILABLE = False
+    try:
+        from winsdk.windows.media.control import (
+            GlobalSystemMediaTransportControlsSession as MediaSession,
+            GlobalSystemMediaTransportControlsSessionManager as SessionManager,
+            GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
+        )
+        WINSDK_AVAILABLE = True
+    except ImportError:
+        WINSDK_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +49,7 @@ class MediaController:
 
         if not WINSDK_AVAILABLE:
             logger.warning(
-                "winsdk is not available; GSMTC media auto-pause/resume is disabled."
+                "winrt-Windows.Media.Control is not installed; GSMTC media auto-pause/resume is disabled."
             )
         elif self.enabled:
             self._start_worker()

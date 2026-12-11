@@ -4,7 +4,6 @@ Uses continuous rolling ring buffers (FIFO) with condition variable sleep,
 ensuring zero CPU utilization while waiting for hardware audio interrupts.
 """
 
-import collections
 import logging
 import threading
 import time
@@ -12,6 +11,9 @@ from typing import Optional, Tuple
 
 import numpy as np
 import pyaudiowpatch as pyaudio
+
+from src.dsp import SampleRingBuffer, StreamingResampler
+from src.echo import analyze_echo
 
 logger = logging.getLogger(__name__)
 
@@ -25,29 +27,49 @@ class DualStreamCapture:
         self.target_rate = int(self.audio_cfg.get("sample_rate", 16000))
         self.chunk_size = int(self.audio_cfg.get("frame_samples", 512))
         self.speaker_bleed_factor = float(self.audio_cfg.get("speaker_bleed_factor", 0.15))
+        # Longest speaker->mic delay searched by echo rejection
+        echo_delay_ms = float(self.audio_cfg.get("echo_max_delay_ms", 40))
+        self.max_echo_lag = max(0, int(self.target_rate * echo_delay_ms / 1000.0))
+        # Older loopback samples kept so delayed echo can still be matched
+        self._loop_tail = np.zeros(self.max_echo_lag, dtype=np.float32)
+        self.last_echo_lag = 0
 
         self.p: Optional[pyaudio.PyAudio] = None
         self.mic_stream = None
         self.loop_stream = None
 
-        # Continuous FIFO sample deques
-        self.mic_buffer = collections.deque(maxlen=32000)
-        self.loop_buffer = collections.deque(maxlen=32000)
+        # Continuous FIFO sample ring buffers (numpy, no per-sample Python loops)
+        self.mic_buffer = SampleRingBuffer(32000)
+        self.loop_buffer = SampleRingBuffer(32000)
         # Condition variable for zero-CPU event sleeping
         self._cond = threading.Condition()
 
         self._running = False
+        self._last_mic_data_time = 0.0
+        self._started_at = 0.0
         self.mic_dev_info = None
         self.loop_dev_info = None
 
     def start(self):
-        """Initialize WASAPI devices and start recording streams."""
+        """Initialize WASAPI devices and start recording streams.
+
+        On failure everything opened so far is closed again before the error
+        propagates, so the caller can simply retry later.
+        """
         if self._running:
             return
+        try:
+            self._start_streams()
+        except Exception:
+            self.stop()
+            raise
+
+    def _start_streams(self):
 
         with self._cond:
             self.mic_buffer.clear()
             self.loop_buffer.clear()
+        self._loop_tail = np.zeros(self.max_echo_lag, dtype=np.float32)
 
         self.p = pyaudio.PyAudio()
 
@@ -72,16 +94,19 @@ class DualStreamCapture:
         mic_channels = min(2, int(self.mic_dev_info["maxInputChannels"]))
         loop_channels = min(2, int(self.loop_dev_info["maxInputChannels"]))
 
+        mic_resampler = StreamingResampler(mic_rate, self.target_rate)
+        loop_resampler = StreamingResampler(loop_rate, self.target_rate)
+
         def mic_callback(in_data, frame_count, time_info, status):
             if not self._running:
                 return (None, pyaudio.paComplete)
             raw = np.frombuffer(in_data, dtype=np.float32)
             if mic_channels > 1:
                 raw = raw.reshape(-1, mic_channels).mean(axis=1)
-            if mic_rate != self.target_rate:
-                raw = self._resample(raw, mic_rate, self.target_rate)
+            raw = mic_resampler.process(raw)
 
             with self._cond:
+                self._last_mic_data_time = time.monotonic()
                 self.mic_buffer.extend(raw)
                 if len(self.mic_buffer) >= self.chunk_size:
                     self._cond.notify()
@@ -93,14 +118,15 @@ class DualStreamCapture:
             raw = np.frombuffer(in_data, dtype=np.float32)
             if loop_channels > 1:
                 raw = raw.reshape(-1, loop_channels).mean(axis=1)
-            if loop_rate != self.target_rate:
-                raw = self._resample(raw, loop_rate, self.target_rate)
+            raw = loop_resampler.process(raw)
 
             with self._cond:
                 self.loop_buffer.extend(raw)
             return (None, pyaudio.paContinue)
 
         self._running = True
+        self._started_at = time.monotonic()
+        self._last_mic_data_time = self._started_at
 
         self.mic_stream = self.p.open(
             format=pyaudio.paFloat32,
@@ -123,14 +149,6 @@ class DualStreamCapture:
         self.mic_stream.start_stream()
         self.loop_stream.start_stream()
 
-    @staticmethod
-    def _resample(audio: np.ndarray, orig_rate: int, target_rate: int) -> np.ndarray:
-        target_len = int(len(audio) * target_rate / orig_rate)
-        if target_len <= 0:
-            return np.zeros(0, dtype=np.float32)
-        orig_indices = np.linspace(0, len(audio) - 1, num=target_len)
-        return np.interp(orig_indices, np.arange(len(audio)), audio).astype(np.float32)
-
     def read_clean_frame(self, timeout: float = 0.05) -> Tuple[np.ndarray, float, float, bool]:
         """Extracts a continuous 512-sample contiguous frame and performs acoustic analysis.
         
@@ -142,43 +160,67 @@ class DualStreamCapture:
                 self._cond.wait(timeout=timeout)
 
             if len(self.mic_buffer) >= self.chunk_size:
-                mic_frame = np.array([self.mic_buffer.popleft() for _ in range(self.chunk_size)], dtype=np.float32)
+                mic_frame = self.mic_buffer.read(self.chunk_size)
             else:
                 mic_frame = np.zeros(self.chunk_size, dtype=np.float32)
 
+            # Time-align loopback with the mic frame. Both buffers end at
+            # "now", so the loopback samples matching the oldest mic frame
+            # start (loop_len - mic_len) samples in. Anything older is stale:
+            # without this trim the loopback could drift up to 2 s behind.
+            excess = len(self.loop_buffer) - len(self.mic_buffer) - self.chunk_size
+            if excess > 0:
+                self.loop_buffer.drop(excess)
+
             if len(self.loop_buffer) >= self.chunk_size:
-                loop_frame = np.array([self.loop_buffer.popleft() for _ in range(self.chunk_size)], dtype=np.float32)
+                loop_frame = self.loop_buffer.read(self.chunk_size)
             else:
                 loop_frame = np.zeros(self.chunk_size, dtype=np.float32)
 
         mic_rms = float(np.sqrt(np.mean(mic_frame**2)))
         loop_rms = float(np.sqrt(np.mean(loop_frame**2)))
 
-        is_echo = False
-        clean_mic = mic_frame.copy()
+        loop_history = np.concatenate([self._loop_tail, loop_frame])
+        if self.max_echo_lag:
+            self._loop_tail = loop_history[-self.max_echo_lag:].copy()
 
-        # Acoustic Echo Analysis:
-        if loop_rms > 0.01:
-            mic_std = np.std(mic_frame)
-            loop_std = np.std(loop_frame)
+        # Acoustic echo analysis over a range of speaker->mic delays
+        result = analyze_echo(
+            mic_frame,
+            loop_history,
+            mic_rms,
+            loop_rms,
+            speaker_bleed_factor=self.speaker_bleed_factor,
+        )
+        self.last_echo_lag = result.lag_samples
+        clean_mic = np.zeros_like(mic_frame) if result.is_echo else mic_frame
 
-            if mic_std > 1e-4 and loop_std > 1e-4:
-                mic_norm = mic_frame - np.mean(mic_frame)
-                loop_norm = loop_frame - np.mean(loop_frame)
-                correlation = float(np.dot(mic_norm, loop_norm) / (mic_std * loop_std * self.chunk_size))
-            else:
-                correlation = 0.0
+        return clean_mic, mic_rms, loop_rms, result.is_echo
 
-            expected_bleed = loop_rms * self.speaker_bleed_factor
+    @property
+    def running(self) -> bool:
+        return self._running
 
-            # If microphone strongly correlates with PC output and has no distinct speech energy:
-            if correlation > 0.60 or (mic_rms < expected_bleed * 1.5 and correlation > 0.30):
-                is_echo = True
-                clean_mic = np.zeros_like(mic_frame)
-            else:
-                is_echo = False
+    def is_stalled(self, stall_sec: float = 2.0) -> bool:
+        """True if capture is meant to be running but the mic stopped delivering audio.
 
-        return clean_mic, mic_rms, loop_rms, is_echo
+        This is what an unplugged or disabled mic looks like: PortAudio stops
+        calling back, and read_clean_frame() would hand out silence forever.
+        """
+        if not self._running:
+            return False
+        now = time.monotonic()
+        with self._cond:
+            last = self._last_mic_data_time
+        if now - last > stall_sec:
+            return True
+        for stream in (self.mic_stream, self.loop_stream):
+            try:
+                if stream is not None and not stream.is_active():
+                    return True
+            except Exception:
+                return True
+        return False
 
     def stop(self):
         """Stop and close all audio streams."""
@@ -203,3 +245,6 @@ class DualStreamCapture:
                 self.p.terminate()
             except Exception:
                 pass
+        self.mic_stream = None
+        self.loop_stream = None
+        self.p = None

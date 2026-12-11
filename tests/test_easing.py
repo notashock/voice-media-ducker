@@ -1,14 +1,14 @@
 """Unit tests for S-curve easing and audio ramp calculation."""
 
-import math
 import pytest
 
 
+from src.easing import ease, ramp_value
+
+
 def calculate_scurve_volume(start_ratio: float, target_ratio: float, progress: float) -> float:
-    """Calculates cosine smoothstep interpolation."""
-    p = min(1.0, max(0.0, progress))
-    eased = 0.5 * (1.0 - math.cos(math.pi * p))
-    return start_ratio + (target_ratio - start_ratio) * eased
+    """Exercise the real easing code used by AudioManager's volume ramp."""
+    return ramp_value(start_ratio, target_ratio, progress, "scurve")
 
 
 def test_scurve_endpoints():
@@ -31,3 +31,8 @@ def test_scurve_smooth_gradient():
 
     # Gradient near the midpoint must be noticeably higher than near the onset
     assert step_mid > step_0
+
+
+def test_linear_curve_and_clamping():
+    assert ease(0.25, "linear") == 0.25
+    assert ease(-1.0) == 0.0 and ease(2.0) == 1.0

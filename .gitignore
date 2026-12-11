@@ -27,3 +27,9 @@ desktop.ini
 *.log
 *.tmp
 temp/
+
+# Service log output
+logs/
+
+# Crash-recovery state
+.state/
