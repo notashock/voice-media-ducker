@@ -24,6 +24,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 from src.audio_manager import AudioManager
 from src.media_controller import MediaController
+from src.presence_monitor import PresenceMonitor
 from src.state_machine import DuckState, VoiceDuckerStateMachine
 from src.stream_capture import DualStreamCapture
 from src.vad_detector import MultiTierVAD
@@ -151,30 +152,26 @@ def run_service(config: dict, debug_mode: bool = False):
         standby_enabled,
     )
 
+    presence = PresenceMonitor(audio_manager, media_controller, interval_sec=2.0)
+    presence.start()
     stream_capture.start()
 
-    last_session_check = 0.0
     last_ui_draw = 0.0
     last_media_active_time = time.monotonic()
-    active_calls = []
+    last_presence_seen = 0.0
 
     try:
         while True:
             now = time.monotonic()
 
-            # Poll active sessions and media presence periodically
-            if now - last_session_check > 2.0:
-                active_calls = audio_manager.get_active_call_apps()
-                has_active_media = (
-                    media_controller.is_any_media_playing()
-                    or media_controller.has_paused_media()
-                    or audio_manager.has_active_audio_output()
-                )
-
-                if has_active_media or state_machine.current_state != DuckState.IDLE:
+            # The presence monitor polls media/call state on its own thread;
+            # here we only read its latest snapshot, so the audio loop never blocks.
+            snap = presence.snapshot
+            active_calls = snap.active_calls
+            if snap.updated_at > last_presence_seen:
+                last_presence_seen = snap.updated_at
+                if snap.media_active or state_machine.current_state != DuckState.IDLE:
                     last_media_active_time = now
-
-                last_session_check = now
 
                 # Check if we should enter Deep Standby (0% CPU, release microphone)
                 if standby_enabled and (state_machine.current_state == DuckState.IDLE):
@@ -185,23 +182,24 @@ def run_service(config: dict, debug_mode: bool = False):
                         logger.info("No media active -> Entering Deep Standby (0% CPU)")
 
                         stream_capture.stop()
+                        presence.interval_sec = standby_poll_sec
 
-                        # Standby loop: poll lightly until media begins playing
+                        # Standby loop: sleep until the monitor sees playback start
                         while True:
-                            time.sleep(standby_poll_sec)
-                            if (
-                                media_controller.is_any_media_playing()
-                                or audio_manager.has_active_audio_output()
-                            ):
+                            snap = presence.wait_for_update(after=last_presence_seen, timeout=standby_poll_sec * 2)
+                            last_presence_seen = snap.updated_at
+                            if snap.playback_started:
                                 if debug_mode:
                                     print("[WAKE] Media playback detected! Reactivating microphone...")
                                 logger.info("Media playback detected -> Reactivating microphone stream")
 
+                                presence.interval_sec = 2.0
                                 stream_capture.start()
                                 state_machine.reset()
+                                vad.reset()
                                 last_media_active_time = time.monotonic()
-                                last_session_check = time.monotonic()
                                 break
+                        continue
 
             # Read synchronized continuous frames (blocks on condition event)
             clean_frame, mic_rms, loop_rms, is_echo = stream_capture.read_clean_frame(timeout=0.04)
@@ -244,6 +242,7 @@ def run_service(config: dict, debug_mode: bool = False):
     except KeyboardInterrupt:
         print("\n\nStopping service and safely restoring audio volumes...")
     finally:
+        presence.stop()
         stream_capture.stop()
         if media_controller:
             media_controller.resume_paused_media()

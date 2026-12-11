@@ -99,3 +99,50 @@ def test_silence_after_pause_resumes_media_then_ramps_volume():
     mock_media.resume_paused_media.assert_called_once()
     # Volume ramped back to 100%
     mock_audio.set_duck_target.assert_called_with(False)
+
+
+def test_pause_attempted_only_once_when_nothing_to_pause():
+    """With no pausable session, pause must not be retried on every speech frame."""
+    mock_audio = MagicMock()
+    mock_media = MagicMock()
+    mock_media.pause_active_media.return_value = False
+
+    sm = VoiceDuckerStateMachine(
+        mock_audio,
+        media_controller=mock_media,
+        debounce_frames=1,
+        pause_after_speech_ms=4000,
+        silence_exit_ms=3000,
+    )
+
+    t = 0.0
+    while t < 8.0:  # 8 seconds of continuous speech at ~32 ms frames
+        state = sm.process_speech_event(is_speech=True, timestamp=t)
+        t += 0.032
+
+    assert state == DuckState.DUCKED
+    assert mock_media.pause_active_media.call_count == 1
+
+
+def test_pause_attempt_rearms_for_next_conversation():
+    mock_audio = MagicMock()
+    mock_media = MagicMock()
+    mock_media.pause_active_media.return_value = False
+
+    sm = VoiceDuckerStateMachine(
+        mock_audio,
+        media_controller=mock_media,
+        debounce_frames=1,
+        min_conversation_hold_ms=0,
+        pause_after_speech_ms=1000,
+        silence_exit_ms=500,
+    )
+
+    for t in (0.0, 1.0, 1.5):
+        sm.process_speech_event(is_speech=True, timestamp=t)
+    sm.process_speech_event(is_speech=False, timestamp=1.6)
+    assert sm.process_speech_event(is_speech=False, timestamp=2.2) == DuckState.IDLE
+
+    for t in (5.0, 6.0):
+        sm.process_speech_event(is_speech=True, timestamp=t)
+    assert mock_media.pause_active_media.call_count == 2

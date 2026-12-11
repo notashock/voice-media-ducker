@@ -45,6 +45,10 @@ class VoiceDuckerStateMachine:
         self.last_speech_time = 0.0
         self.consecutive_speech_frames = 0
         self.media_was_paused = False
+        # Pause is attempted at most once per conversation. Without this, when no
+        # pausable GSMTC session exists (e.g. game audio), the pause call was
+        # retried on every speech frame (~31 times a second) in the audio loop.
+        self.pause_attempted = False
 
     def process_speech_event(self, is_speech: bool, timestamp: Optional[float] = None) -> DuckState:
         """Process an audio frame speech event and update conversational state.
@@ -70,6 +74,7 @@ class VoiceDuckerStateMachine:
                 self.conversation_start_time = now
                 self.last_speech_time = now
                 self.media_was_paused = False
+                self.pause_attempted = False
                 self.current_state = DuckState.DUCKED
                 logger.debug("Conversation started at %.2fs (debounced)", now)
                 if self.audio_manager:
@@ -80,13 +85,19 @@ class VoiceDuckerStateMachine:
                 convo_duration = now - self.conversation_start_time
 
                 # Check if conversation has exceeded auto-pause threshold
-                if not self.media_was_paused and self.media_controller and (convo_duration >= self.pause_after_speech_duration):
+                if (
+                    not self.pause_attempted
+                    and self.media_controller
+                    and convo_duration >= self.pause_after_speech_duration
+                ):
+                    self.pause_attempted = True
                     paused = self.media_controller.pause_active_media()
                     if paused:
                         self.media_was_paused = True
                         logger.info("Extended speech (%.2fs >= %.2fs) -> Paused active media", convo_duration, self.pause_after_speech_duration)
                         self.current_state = DuckState.PAUSED
                     else:
+                        logger.info("Extended speech but no pausable media session; staying ducked")
                         self.current_state = DuckState.DUCKED
                 elif self.media_was_paused:
                     self.current_state = DuckState.PAUSED
@@ -140,5 +151,6 @@ class VoiceDuckerStateMachine:
         self.conversation_start_time = 0.0
         self.last_speech_time = 0.0
         self.consecutive_speech_frames = 0
+        self.pause_attempted = False
         if self.audio_manager:
             self.audio_manager.set_duck_target(False)
