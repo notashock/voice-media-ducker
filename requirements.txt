@@ -1,19 +1,23 @@
-# Windows Voice-Activated Media Ducking Service
+# Windows Voice-Activated Media Ducking Service (runtime dependencies)
+
+# Windows Audio Session control
 pycaw>=20240210
 comtypes>=1.4.0
-psutil>=5.9.0
+psutil>=5.9.0               # used by pycaw to resolve session process names
 
 # Audio Capture (WASAPI Mic & WASAPI Loopback)
-sounddevice>=0.4.6
 pyaudiowpatch>=0.2.12.9
 numpy>=1.24.0
 
 # Neural Voice Activity Detection (Silero VAD)
 onnxruntime>=1.16.0
 
-# Windows Media Control (GSMTC)
-winsdk>=1.0.0b10
+# Windows Media Control (GSMTC) via the maintained pywinrt packages
+# (replaces the deprecated monolithic `winsdk` package)
+winrt-runtime>=2.0.0
+winrt-Windows.Foundation>=2.0.0
+winrt-Windows.Foundation.Collections>=2.0.0
+winrt-Windows.Media.Control>=2.0.0
 
-# Configuration & Utilities
+# Configuration
 pyyaml>=6.0.1
-pytest>=7.4.0

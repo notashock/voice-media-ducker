@@ -6,7 +6,6 @@ versus media, and performs smooth volume ducking/restoration.
 """
 
 import logging
-import math
 import os
 import threading
 import time
@@ -21,6 +20,7 @@ import comtypes
 from pycaw.constants import AudioDeviceState
 from pycaw.pycaw import AudioSession, AudioUtilities, IAudioMeterInformation, IAudioSessionControl2, ISimpleAudioVolume
 
+from src.easing import ramp_value
 from src.volume_journal import VolumeJournal, plan_recovery
 
 logger = logging.getLogger(__name__)
@@ -329,14 +329,8 @@ class AudioManager:
                 elapsed = now - self._ramp_start_time
                 progress = min(1.0, max(0.0, elapsed / max(self._ramp_duration, 0.001)))
 
-                if self.curve_type == "scurve":
-                    # Cosine smoothstep: 0.5 * (1 - cos(pi * p))
-                    # Produces zero acceleration at edges, eliminating audio pops
-                    eased_progress = 0.5 * (1.0 - math.cos(math.pi * progress))
-                else:
-                    eased_progress = progress
-
-                current = self._ramp_start_ratio + (self.target_duck_ratio - self._ramp_start_ratio) * eased_progress
+                # S-curve (cosine smoothstep) easing, see src/easing.py
+                current = ramp_value(self._ramp_start_ratio, self.target_duck_ratio, progress, self.curve_type)
                 self.current_duck_ratio = current
                 is_complete = progress >= 1.0
 

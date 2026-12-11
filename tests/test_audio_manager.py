@@ -1,6 +1,10 @@
 """Unit tests for AudioManager classification and calculations."""
 
 import pytest
+
+pytest.importorskip("winreg", reason="Windows only")
+pytest.importorskip("pycaw", reason="Windows only")
+
 from src.audio_manager import AudioManager
 
 
