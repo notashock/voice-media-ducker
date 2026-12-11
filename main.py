@@ -21,6 +21,7 @@ if hasattr(sys.stdout, "reconfigure"):
         pass
 
 from src.audio_manager import AudioManager
+from src.capture_supervisor import CaptureSupervisor
 from src.config import load_config
 from src.media_controller import MediaController
 from src.presence_monitor import PresenceMonitor
@@ -148,7 +149,10 @@ def run_service(config: dict, debug_mode: bool = False):
 
     presence = PresenceMonitor(audio_manager, media_controller, interval_sec=2.0)
     presence.start()
-    stream_capture.start()
+    capture = CaptureSupervisor(stream_capture)
+    # Learn the current default devices first so a later switch can be detected
+    capture.update_devices(presence.wait_for_update(after=0.0, timeout=3.0).default_devices)
+    capture.request_start()
 
     last_ui_draw = 0.0
     last_media_active_time = time.monotonic()
@@ -162,6 +166,7 @@ def run_service(config: dict, debug_mode: bool = False):
             # here we only read its latest snapshot, so the audio loop never blocks.
             snap = presence.snapshot
             active_calls = snap.active_calls
+            capture.update_devices(snap.default_devices)
             if snap.updated_at > last_presence_seen:
                 last_presence_seen = snap.updated_at
                 if snap.media_active or state_machine.current_state != DuckState.IDLE:
@@ -175,7 +180,7 @@ def run_service(config: dict, debug_mode: bool = False):
                             sys.stdout.flush()
                         logger.info("No media active -> Entering Deep Standby (0% CPU)")
 
-                        stream_capture.stop()
+                        capture.stop()
                         presence.interval_sec = standby_poll_sec
 
                         # Standby loop: sleep until the monitor sees playback start
@@ -188,12 +193,21 @@ def run_service(config: dict, debug_mode: bool = False):
                                 logger.info("Media playback detected -> Reactivating microphone stream")
 
                                 presence.interval_sec = 2.0
-                                stream_capture.start()
+                                capture.update_devices(snap.default_devices)
+                                capture.request_start()
                                 state_machine.reset()
                                 vad.reset()
                                 last_media_active_time = time.monotonic()
                                 break
                         continue
+
+            # Restart capture on device change, stalled mic or earlier failure
+            if not capture.tick():
+                # No audio right now: treat as silence so any duck/pause ends
+                # normally, and wait for the supervisor's next retry.
+                state_machine.process_speech_event(False, timestamp=now)
+                time.sleep(0.1)
+                continue
 
             # Read synchronized continuous frames (blocks on condition event)
             clean_frame, mic_rms, loop_rms, is_echo = stream_capture.read_clean_frame(timeout=0.04)

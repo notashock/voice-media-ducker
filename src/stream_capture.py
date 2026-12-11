@@ -45,13 +45,26 @@ class DualStreamCapture:
         self._cond = threading.Condition()
 
         self._running = False
+        self._last_mic_data_time = 0.0
+        self._started_at = 0.0
         self.mic_dev_info = None
         self.loop_dev_info = None
 
     def start(self):
-        """Initialize WASAPI devices and start recording streams."""
+        """Initialize WASAPI devices and start recording streams.
+
+        On failure everything opened so far is closed again before the error
+        propagates, so the caller can simply retry later.
+        """
         if self._running:
             return
+        try:
+            self._start_streams()
+        except Exception:
+            self.stop()
+            raise
+
+    def _start_streams(self):
 
         with self._cond:
             self.mic_buffer.clear()
@@ -93,6 +106,7 @@ class DualStreamCapture:
             raw = mic_resampler.process(raw)
 
             with self._cond:
+                self._last_mic_data_time = time.monotonic()
                 self.mic_buffer.extend(raw)
                 if len(self.mic_buffer) >= self.chunk_size:
                     self._cond.notify()
@@ -111,6 +125,8 @@ class DualStreamCapture:
             return (None, pyaudio.paContinue)
 
         self._running = True
+        self._started_at = time.monotonic()
+        self._last_mic_data_time = self._started_at
 
         self.mic_stream = self.p.open(
             format=pyaudio.paFloat32,
@@ -181,6 +197,31 @@ class DualStreamCapture:
 
         return clean_mic, mic_rms, loop_rms, result.is_echo
 
+    @property
+    def running(self) -> bool:
+        return self._running
+
+    def is_stalled(self, stall_sec: float = 2.0) -> bool:
+        """True if capture is meant to be running but the mic stopped delivering audio.
+
+        This is what an unplugged or disabled mic looks like: PortAudio stops
+        calling back, and read_clean_frame() would hand out silence forever.
+        """
+        if not self._running:
+            return False
+        now = time.monotonic()
+        with self._cond:
+            last = self._last_mic_data_time
+        if now - last > stall_sec:
+            return True
+        for stream in (self.mic_stream, self.loop_stream):
+            try:
+                if stream is not None and not stream.is_active():
+                    return True
+            except Exception:
+                return True
+        return False
+
     def stop(self):
         """Stop and close all audio streams."""
         self._running = False
@@ -204,3 +245,6 @@ class DualStreamCapture:
                 self.p.terminate()
             except Exception:
                 pass
+        self.mic_stream = None
+        self.loop_stream = None
+        self.p = None

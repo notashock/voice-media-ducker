@@ -1,4 +1,4 @@
-"""Background poller for media presence and active call apps.
+"""Background poller for media presence, active call apps and default devices.
 
 Checking GSMTC sessions and enumerating Windows audio sessions can take
 hundreds of milliseconds. Doing it inline in the audio loop stalled frame
@@ -10,7 +10,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import List
+from typing import List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +23,8 @@ class PresenceSnapshot:
     paused_by_us: bool = False
     audio_output: bool = False
     active_calls: List[str] = field(default_factory=list)
+    # (default speaker id, default mic id); changes when the user switches devices
+    default_devices: Tuple[Optional[str], Optional[str]] = (None, None)
     updated_at: float = 0.0
 
     @property
@@ -70,11 +72,18 @@ class PresenceMonitor:
             except Exception as e:
                 logger.debug("Audio output poll failed: %s", e)
 
+        try:
+            default_devices = tuple(self.audio_manager.get_default_device_ids())
+        except Exception as e:
+            logger.debug("Default device poll failed: %s", e)
+            default_devices = (None, None)
+
         snapshot = PresenceSnapshot(
             media_playing=media_playing,
             paused_by_us=paused_by_us,
             audio_output=audio_output,
             active_calls=calls,
+            default_devices=default_devices,
             updated_at=time.monotonic(),
         )
         with self._updated:

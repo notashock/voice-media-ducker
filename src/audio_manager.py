@@ -136,6 +136,37 @@ class AudioManager:
         except Exception as e:
             logger.debug("Failed refreshing audio endpoints: %s", e)
 
+    @staticmethod
+    def _endpoint_id(device) -> Optional[str]:
+        """Endpoint ID of a pycaw device (AudioDevice in new pycaw, raw IMMDevice in old)."""
+        if device is None:
+            return None
+        dev_id = getattr(device, "id", None)
+        if dev_id:
+            return str(dev_id)
+        try:
+            return str(device.GetId())
+        except Exception:
+            return None
+
+    def get_default_device_ids(self) -> Tuple[Optional[str], Optional[str]]:
+        """Return (default speaker id, default microphone id); None where unavailable.
+
+        Used to notice when the user switches output/input (e.g. plugs in
+        headphones), so capture can be restarted on the new devices.
+        Call from a thread that has COM initialised.
+        """
+        speaker_id = mic_id = None
+        try:
+            speaker_id = self._endpoint_id(AudioUtilities.GetSpeakers())
+        except Exception as e:
+            logger.debug("No default render device: %s", e)
+        try:
+            mic_id = self._endpoint_id(AudioUtilities.GetMicrophone())
+        except Exception as e:
+            logger.debug("No default capture device: %s", e)
+        return speaker_id, mic_id
+
     def is_process_using_microphone(self, proc_name: str) -> bool:
         """Cached wrapper around the registry check.
 
