@@ -26,6 +26,7 @@ Double-click `run_background.bat` or run:
 .\.venv\Scripts\pythonw.exe main.py --run
 ```
 Runs completely in the background without any visible console window.
+Logs are written to `logs/voice-media-ducker.log` (rotated at ~1 MB, see the `logging` section of `config.yaml`), so you can check what the service did while it was running silently.
 
 ### 3. Autostart on Windows Logon & Wake
 Run `scripts/install_autostart.bat` (or PowerShell `scripts/install_autostart.ps1`).  

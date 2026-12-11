@@ -8,9 +8,12 @@ Zoom, Google Meet), and runs in deep 0% CPU standby when no media is playing.
 
 import argparse
 import logging
+import logging.handlers
 import os
 import sys
 import time
+from typing import Optional
+
 import yaml
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -25,12 +28,59 @@ from src.state_machine import DuckState, VoiceDuckerStateMachine
 from src.stream_capture import DualStreamCapture
 from src.vad_detector import MultiTierVAD
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%H:%M:%S",
-)
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 logger = logging.getLogger("VoiceMediaDucker")
+
+
+def setup_logging(config: dict, debug_mode: bool = False) -> Optional[str]:
+    """Configure logging to a rotating file, plus the console when one exists.
+
+    Under pythonw.exe there is no console (sys.stdout/sys.stderr are None), so
+    without a file handler every log line in background mode would be lost.
+
+    Returns the absolute path of the log file, or None if file logging is off.
+    """
+    log_cfg = config.get("logging", {}) or {}
+    level_name = str(log_cfg.get("level", "INFO")).upper()
+    level = getattr(logging, level_name, logging.INFO)
+    log_file = log_cfg.get("file", "logs/voice-media-ducker.log")
+    max_bytes = int(log_cfg.get("max_bytes", 1_000_000))
+    backup_count = int(log_cfg.get("backup_count", 3))
+
+    root = logging.getLogger()
+    root.setLevel(level)
+    for handler in list(root.handlers):
+        root.removeHandler(handler)
+
+    formatter = logging.Formatter(
+        "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    log_path = None
+    if log_file:
+        log_path = log_file if os.path.isabs(log_file) else os.path.join(PROJECT_ROOT, log_file)
+        try:
+            os.makedirs(os.path.dirname(log_path), exist_ok=True)
+            file_handler = logging.handlers.RotatingFileHandler(
+                log_path, maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8"
+            )
+            file_handler.setFormatter(formatter)
+            root.addHandler(file_handler)
+        except OSError as e:
+            log_path = None
+            if sys.stderr is not None:
+                sys.stderr.write(f"Could not open log file {log_file}: {e}\n")
+
+    # Console output only when a console exists. In debug mode the live meter
+    # owns the terminal, so only warnings and errors go to the console.
+    if sys.stderr is not None:
+        console = logging.StreamHandler(sys.stderr)
+        console.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S"))
+        console.setLevel(logging.WARNING if debug_mode else level)
+        root.addHandler(console)
+
+    return log_path
 
 
 def load_config(config_path: str = "config.yaml") -> dict:
@@ -47,8 +97,7 @@ def draw_meter(val: float, max_val: float = 0.5, length: int = 15) -> str:
     return f"[{'#' * filled}{'-' * (length - filled)}]"
 
 
-def run_service(debug_mode: bool = False, config_path: str = "config.yaml"):
-    config = load_config(config_path)
+def run_service(config: dict, debug_mode: bool = False):
 
     audio_cfg = config.get("audio", {})
     vad_thresh = float(audio_cfg.get("vad_threshold", 0.35))
@@ -92,6 +141,14 @@ def run_service(debug_mode: bool = False, config_path: str = "config.yaml"):
     print(f" VAD Thresh: {vad_thresh:.2f} | Idle Gate: {idle_gate:.4f} RMS | Debounce: {debounce_frames} frames")
     print(f" Deep Standby: {'Enabled (' + str(idle_timeout_sec) + 's idle)' if standby_enabled else 'Disabled'}")
     print(" Press Ctrl+C at any time to quit safely.\n")
+    logger.info(
+        "Service starting (mode=%s, hold=%dms, silence_exit=%dms, auto_pause=%dms, standby=%s)",
+        "debug" if debug_mode else "background",
+        min_convo_ms,
+        silence_exit_ms,
+        pause_speech_ms,
+        standby_enabled,
+    )
 
     stream_capture.start()
 
@@ -124,8 +181,7 @@ def run_service(debug_mode: bool = False, config_path: str = "config.yaml"):
                         if debug_mode:
                             sys.stdout.write("\n[STANDBY] No media active. Capture suspended (0% CPU). Waiting for audio...\n")
                             sys.stdout.flush()
-                        else:
-                            logger.info("No media active -> Entering Deep Standby (0% CPU)")
+                        logger.info("No media active -> Entering Deep Standby (0% CPU)")
 
                         stream_capture.stop()
 
@@ -138,8 +194,7 @@ def run_service(debug_mode: bool = False, config_path: str = "config.yaml"):
                             ):
                                 if debug_mode:
                                     print("[WAKE] Media playback detected! Reactivating microphone...")
-                                else:
-                                    logger.info("Media playback detected -> Reactivating microphone stream")
+                                logger.info("Media playback detected -> Reactivating microphone stream")
 
                                 stream_capture.start()
                                 state_machine.reset()
@@ -194,6 +249,7 @@ def run_service(debug_mode: bool = False, config_path: str = "config.yaml"):
             media_controller.stop()
         audio_manager.restore_all()
         print("Done. All audio sessions restored to original volumes.")
+        logger.info("All audio sessions restored to original volumes")
 
 
 def main():
@@ -205,7 +261,24 @@ def main():
     args = parser.parse_args()
 
     debug = args.debug or not args.run
-    run_service(debug_mode=debug, config_path=args.config)
+
+    config_path = args.config
+    if not os.path.isabs(config_path) and not os.path.exists(config_path):
+        config_path = os.path.join(PROJECT_ROOT, config_path)
+    config = load_config(config_path)
+
+    log_path = setup_logging(config, debug_mode=debug)
+    if log_path and debug:
+        print(f"Logging to {log_path}")
+
+    try:
+        run_service(config, debug_mode=debug)
+    except Exception:
+        logger.exception("Service stopped because of an unhandled error")
+        raise
+    finally:
+        logger.info("Service exited")
+        logging.shutdown()
 
 
 if __name__ == "__main__":

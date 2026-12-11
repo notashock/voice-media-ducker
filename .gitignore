@@ -27,3 +27,6 @@ desktop.ini
 *.log
 *.tmp
 temp/
+
+# Service log output
+logs/
