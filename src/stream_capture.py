@@ -4,7 +4,6 @@ Uses continuous rolling ring buffers (FIFO) with condition variable sleep,
 ensuring zero CPU utilization while waiting for hardware audio interrupts.
 """
 
-import collections
 import logging
 import threading
 import time
@@ -13,6 +12,7 @@ from typing import Optional, Tuple
 import numpy as np
 import pyaudiowpatch as pyaudio
 
+from src.dsp import SampleRingBuffer, StreamingResampler
 from src.echo import analyze_echo
 
 logger = logging.getLogger(__name__)
@@ -38,9 +38,9 @@ class DualStreamCapture:
         self.mic_stream = None
         self.loop_stream = None
 
-        # Continuous FIFO sample deques
-        self.mic_buffer = collections.deque(maxlen=32000)
-        self.loop_buffer = collections.deque(maxlen=32000)
+        # Continuous FIFO sample ring buffers (numpy, no per-sample Python loops)
+        self.mic_buffer = SampleRingBuffer(32000)
+        self.loop_buffer = SampleRingBuffer(32000)
         # Condition variable for zero-CPU event sleeping
         self._cond = threading.Condition()
 
@@ -81,14 +81,16 @@ class DualStreamCapture:
         mic_channels = min(2, int(self.mic_dev_info["maxInputChannels"]))
         loop_channels = min(2, int(self.loop_dev_info["maxInputChannels"]))
 
+        mic_resampler = StreamingResampler(mic_rate, self.target_rate)
+        loop_resampler = StreamingResampler(loop_rate, self.target_rate)
+
         def mic_callback(in_data, frame_count, time_info, status):
             if not self._running:
                 return (None, pyaudio.paComplete)
             raw = np.frombuffer(in_data, dtype=np.float32)
             if mic_channels > 1:
                 raw = raw.reshape(-1, mic_channels).mean(axis=1)
-            if mic_rate != self.target_rate:
-                raw = self._resample(raw, mic_rate, self.target_rate)
+            raw = mic_resampler.process(raw)
 
             with self._cond:
                 self.mic_buffer.extend(raw)
@@ -102,8 +104,7 @@ class DualStreamCapture:
             raw = np.frombuffer(in_data, dtype=np.float32)
             if loop_channels > 1:
                 raw = raw.reshape(-1, loop_channels).mean(axis=1)
-            if loop_rate != self.target_rate:
-                raw = self._resample(raw, loop_rate, self.target_rate)
+            raw = loop_resampler.process(raw)
 
             with self._cond:
                 self.loop_buffer.extend(raw)
@@ -132,14 +133,6 @@ class DualStreamCapture:
         self.mic_stream.start_stream()
         self.loop_stream.start_stream()
 
-    @staticmethod
-    def _resample(audio: np.ndarray, orig_rate: int, target_rate: int) -> np.ndarray:
-        target_len = int(len(audio) * target_rate / orig_rate)
-        if target_len <= 0:
-            return np.zeros(0, dtype=np.float32)
-        orig_indices = np.linspace(0, len(audio) - 1, num=target_len)
-        return np.interp(orig_indices, np.arange(len(audio)), audio).astype(np.float32)
-
     def read_clean_frame(self, timeout: float = 0.05) -> Tuple[np.ndarray, float, float, bool]:
         """Extracts a continuous 512-sample contiguous frame and performs acoustic analysis.
         
@@ -151,7 +144,7 @@ class DualStreamCapture:
                 self._cond.wait(timeout=timeout)
 
             if len(self.mic_buffer) >= self.chunk_size:
-                mic_frame = np.array([self.mic_buffer.popleft() for _ in range(self.chunk_size)], dtype=np.float32)
+                mic_frame = self.mic_buffer.read(self.chunk_size)
             else:
                 mic_frame = np.zeros(self.chunk_size, dtype=np.float32)
 
@@ -160,11 +153,11 @@ class DualStreamCapture:
             # start (loop_len - mic_len) samples in. Anything older is stale:
             # without this trim the loopback could drift up to 2 s behind.
             excess = len(self.loop_buffer) - len(self.mic_buffer) - self.chunk_size
-            for _ in range(max(0, excess)):
-                self.loop_buffer.popleft()
+            if excess > 0:
+                self.loop_buffer.drop(excess)
 
             if len(self.loop_buffer) >= self.chunk_size:
-                loop_frame = np.array([self.loop_buffer.popleft() for _ in range(self.chunk_size)], dtype=np.float32)
+                loop_frame = self.loop_buffer.read(self.chunk_size)
             else:
                 loop_frame = np.zeros(self.chunk_size, dtype=np.float32)
 

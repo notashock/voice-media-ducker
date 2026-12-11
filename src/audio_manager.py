@@ -43,6 +43,10 @@ class AudioManager:
         self.browser_processes = set(p.lower() for p in self.exceptions_cfg.get("browser_processes", []))
         self.protect_system_sounds = bool(self.exceptions_cfg.get("protect_system_sounds", True))
 
+        # {process_name_lower: (checked_at_monotonic, is_using_mic)}
+        self._mic_usage_cache: Dict[str, Tuple[float, bool]] = {}
+        self.mic_cache_ttl_sec = 2.0
+
         # Stores baseline/original volume for sessions: {session_key: original_volume}
         self.original_volumes: Dict[str, float] = {}
         # Tracks current duck state: 0.0 (full normal volume) to 1.0 (fully ducked)
@@ -133,8 +137,25 @@ class AudioManager:
             logger.debug("Failed refreshing audio endpoints: %s", e)
 
     def is_process_using_microphone(self, proc_name: str) -> bool:
-        """Check Windows Registry ConsentStore to determine if an app is actively using the microphone."""
+        """Cached wrapper around the registry check.
+
+        The volume ramp runs at 60 Hz and classifies every session on each
+        tick, so without a cache the registry was scanned dozens of times a
+        second per browser session. Mic state changes on a human timescale,
+        so a short TTL is plenty.
+        """
         proc_lower = proc_name.lower()
+        now = time.monotonic()
+        cached = self._mic_usage_cache.get(proc_lower)
+        if cached is not None and now - cached[0] < self.mic_cache_ttl_sec:
+            return cached[1]
+        in_use = self._query_mic_registry(proc_lower)
+        self._mic_usage_cache[proc_lower] = (now, in_use)
+        return in_use
+
+    def _query_mic_registry(self, proc_lower: str) -> bool:
+        """Check Windows Registry ConsentStore to determine if an app is actively using the microphone."""
+        proc_name = proc_lower
         base_path = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\NonPackaged"
 
         try:
