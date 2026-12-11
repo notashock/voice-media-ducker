@@ -13,6 +13,8 @@ from typing import Optional, Tuple
 import numpy as np
 import pyaudiowpatch as pyaudio
 
+from src.echo import analyze_echo
+
 logger = logging.getLogger(__name__)
 
 
@@ -25,6 +27,12 @@ class DualStreamCapture:
         self.target_rate = int(self.audio_cfg.get("sample_rate", 16000))
         self.chunk_size = int(self.audio_cfg.get("frame_samples", 512))
         self.speaker_bleed_factor = float(self.audio_cfg.get("speaker_bleed_factor", 0.15))
+        # Longest speaker->mic delay searched by echo rejection
+        echo_delay_ms = float(self.audio_cfg.get("echo_max_delay_ms", 40))
+        self.max_echo_lag = max(0, int(self.target_rate * echo_delay_ms / 1000.0))
+        # Older loopback samples kept so delayed echo can still be matched
+        self._loop_tail = np.zeros(self.max_echo_lag, dtype=np.float32)
+        self.last_echo_lag = 0
 
         self.p: Optional[pyaudio.PyAudio] = None
         self.mic_stream = None
@@ -48,6 +56,7 @@ class DualStreamCapture:
         with self._cond:
             self.mic_buffer.clear()
             self.loop_buffer.clear()
+        self._loop_tail = np.zeros(self.max_echo_lag, dtype=np.float32)
 
         self.p = pyaudio.PyAudio()
 
@@ -146,6 +155,14 @@ class DualStreamCapture:
             else:
                 mic_frame = np.zeros(self.chunk_size, dtype=np.float32)
 
+            # Time-align loopback with the mic frame. Both buffers end at
+            # "now", so the loopback samples matching the oldest mic frame
+            # start (loop_len - mic_len) samples in. Anything older is stale:
+            # without this trim the loopback could drift up to 2 s behind.
+            excess = len(self.loop_buffer) - len(self.mic_buffer) - self.chunk_size
+            for _ in range(max(0, excess)):
+                self.loop_buffer.popleft()
+
             if len(self.loop_buffer) >= self.chunk_size:
                 loop_frame = np.array([self.loop_buffer.popleft() for _ in range(self.chunk_size)], dtype=np.float32)
             else:
@@ -154,31 +171,22 @@ class DualStreamCapture:
         mic_rms = float(np.sqrt(np.mean(mic_frame**2)))
         loop_rms = float(np.sqrt(np.mean(loop_frame**2)))
 
-        is_echo = False
-        clean_mic = mic_frame.copy()
+        loop_history = np.concatenate([self._loop_tail, loop_frame])
+        if self.max_echo_lag:
+            self._loop_tail = loop_history[-self.max_echo_lag:].copy()
 
-        # Acoustic Echo Analysis:
-        if loop_rms > 0.01:
-            mic_std = np.std(mic_frame)
-            loop_std = np.std(loop_frame)
+        # Acoustic echo analysis over a range of speaker->mic delays
+        result = analyze_echo(
+            mic_frame,
+            loop_history,
+            mic_rms,
+            loop_rms,
+            speaker_bleed_factor=self.speaker_bleed_factor,
+        )
+        self.last_echo_lag = result.lag_samples
+        clean_mic = np.zeros_like(mic_frame) if result.is_echo else mic_frame
 
-            if mic_std > 1e-4 and loop_std > 1e-4:
-                mic_norm = mic_frame - np.mean(mic_frame)
-                loop_norm = loop_frame - np.mean(loop_frame)
-                correlation = float(np.dot(mic_norm, loop_norm) / (mic_std * loop_std * self.chunk_size))
-            else:
-                correlation = 0.0
-
-            expected_bleed = loop_rms * self.speaker_bleed_factor
-
-            # If microphone strongly correlates with PC output and has no distinct speech energy:
-            if correlation > 0.60 or (mic_rms < expected_bleed * 1.5 and correlation > 0.30):
-                is_echo = True
-                clean_mic = np.zeros_like(mic_frame)
-            else:
-                is_echo = False
-
-        return clean_mic, mic_rms, loop_rms, is_echo
+        return clean_mic, mic_rms, loop_rms, result.is_echo
 
     def stop(self):
         """Stop and close all audio streams."""

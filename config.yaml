@@ -12,6 +12,7 @@ audio:
   vad_threshold: 0.35         # Neural voice activity confidence threshold (0.0 to 1.0)
   energy_threshold: 0.012     # Minimum RMS voice threshold for room acoustics
   speaker_bleed_factor: 0.15  # Expected acoustic transfer from speakers to laptop mic
+  echo_max_delay_ms: 40       # Longest speaker-to-mic delay searched when rejecting echo
   debounce_frames: 3          # Require 3 consecutive speech frames (~96ms) to trigger ducking (rejects clicks/bumps)
   curve_type: "scurve"        # Volume ramp easing: "scurve" (smooth cosine) or "linear"
   state_file: ".state/ducked_volumes.json" # Original volumes saved here while ducked, so a crash can be undone
